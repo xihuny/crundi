@@ -14,10 +14,42 @@
  */
 
 import { Tunnel } from 'cloudflared';
+import { writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { emitServiceUpdate } from './services.js';
 
 // key -> TunnelEntry
 const tunnels = new Map();
+
+/**
+ * Path to an empty config file forced onto quick tunnels via `--config`.
+ *
+ * cloudflared auto-loads ~/.cloudflared/config.yml (or /etc/cloudflared/…)
+ * even in quick-tunnel mode. If the user has a leftover NAMED-tunnel config
+ * there, its `tunnel:` / `credentials-file:` / `ingress:` rules hijack the
+ * quick tunnel: the *.trycloudflare.com hostname gets routed by the named
+ * tunnel's ingress (often falling through to an http_status:404 catch-all),
+ * and the edge returns 404 / 530 / 1033 instead of serving our --url.
+ *
+ * Pointing --config at an empty file makes the quick tunnel ignore the global
+ * config entirely. cloudflared has no --no-config flag, so an empty file is the
+ * cross-platform way to do this.
+ */
+let emptyConfigPath = null;
+function getEmptyConfigPath() {
+  if (emptyConfigPath) return emptyConfigPath;
+  const p = join(tmpdir(), 'crundi-cloudflared-empty.yml');
+  try {
+    writeFileSync(p, '', 'utf8');
+    emptyConfigPath = p;
+  } catch {
+    // If we can't write it, fall back to no override (better a possibly-broken
+    // tunnel than a crash). spawnTunnel handles a null path gracefully.
+    emptyConfigPath = null;
+  }
+  return emptyConfigPath;
+}
 
 /**
  * @typedef {Object} TunnelEntry
@@ -85,7 +117,10 @@ export function startNamedTunnel(key, token, url) {
 function spawnTunnel(key, port, restartCount) {
   let t;
   try {
-    t = Tunnel.quick(`http://localhost:${port}`);
+    // Force an empty --config so a stray ~/.cloudflared/config.yml can't hijack
+    // routing for the quick tunnel (see getEmptyConfigPath above).
+    const cfg = getEmptyConfigPath();
+    t = Tunnel.quick(`http://localhost:${port}`, cfg ? { '--config': cfg } : {});
   } catch (err) {
     return { ok: false, error: `Failed to spawn cloudflared: ${err.message}` };
   }
@@ -247,15 +282,27 @@ function spawnNamedTunnel(key, token, url, restartCount) {
 export async function waitForTunnel(key, timeoutMs = 30000) {
   const deadline = Date.now() + timeoutMs;
 
-  // Wait for both the URL and the 'connected' event (status === 'active').
-  // The 'connected' event means the Cloudflare edge has registered a connection
-  // for this tunnel — so the URL will actually resolve/serve. Avoid HTTP probing
-  // which can interfere with edge establishment and cause false negatives.
+  // Stage 1: wait for the URL AND the 'connected' event (status === 'active').
+  // 'connected' means the Cloudflare edge has registered a connection for this
+  // tunnel. Necessary, but NOT sufficient — the edge can register the connection
+  // yet still serve 530/1033/404 while routing settles (or if config hijacks it),
+  // so we don't return on this alone.
+  let url = null;
   while (Date.now() < deadline) {
     const e = tunnels.get(key);
     if (!e || e.status === 'stopped') throw new Error('Tunnel stopped before it became ready');
-    if (e.url && e.status === 'active') return e.url;
+    if (e.url && e.status === 'active') { url = e.url; break; }
     await delay(500);
+  }
+
+  // Stage 2: probe the URL until it actually serves (no Cloudflare 530 tunnel
+  // error) or we hit the deadline. This catches the case where a connection is
+  // registered but the edge isn't yet routing to our tunnel.
+  while (url && Date.now() < deadline) {
+    const e = tunnels.get(key);
+    if (!e || e.status === 'stopped') throw new Error('Tunnel stopped before it became ready');
+    if (await probeUrl(url)) return url;
+    await delay(1000);
   }
 
   // Timed out — return the URL anyway if we have one (edge may just be slow).
