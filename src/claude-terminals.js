@@ -262,7 +262,7 @@ export function createClaudeTerminals({ apiUrl: initApiUrl, apiKey: initApiKey }
     const claudeTokens = ['claude', ...flagList];
     if (cleanPrompt) claudeTokens.push(cleanPrompt);
 
-    const shell = isWin ? 'cmd.exe' : '/bin/bash';
+    const shell = isWin ? 'cmd.exe' : (process.env.SHELL || '/bin/bash');
     let shellArgs;
     if (shellOnly) {
       // "Empty shell": just an interactive shell, no command.

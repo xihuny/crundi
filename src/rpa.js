@@ -136,6 +136,9 @@ export function removeTask() {
  * Returns { ok: boolean, error?: string }
  */
 export function disconnectRdp() {
+  if (process.platform !== 'win32') {
+    return { ok: false, error: 'Locked-screen capture (RDP disconnect) is a Windows-only feature.' };
+  }
   try {
     execSync(
       `schtasks /run /tn "${TASK_NAME}"`,

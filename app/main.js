@@ -20,18 +20,47 @@ const { autoUpdater } = electronUpdater;
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
+// process.resourcesPath points at the bundle's resources dir on every platform
+// (Contents/Resources on macOS, <root>/resources on Windows/Linux). Deriving it
+// from the exe path is Windows-only and breaks on macOS.
 const appRoot = app.isPackaged
-  ? join(dirname(app.getPath('exe')), 'resources', 'app.asar.unpacked')
+  ? join(process.resourcesPath, 'app.asar.unpacked')
   : join(__dirname, '..');
 const srcDir = join(appRoot, 'src');
 const assetsDir = app.isPackaged
-  ? join(dirname(app.getPath('exe')), 'resources', 'assets')
+  ? join(process.resourcesPath, 'assets')
   : join(__dirname, '..', 'assets');
 
 // Crundi data directory — separate from old "Claude Telegram Bot" app
 const userDataDir = app.isPackaged ? app.getPath('userData') : join(__dirname, '..');
 const envPath = join(userDataDir, '.env');
 const dataDir = app.isPackaged ? join(userDataDir, 'data') : join(__dirname, '..', 'data');
+
+// Cross-platform icon: .ico on Windows, PNG elsewhere (macOS dock uses the
+// bundle .icns; this is for the window/tray).
+const windowIconPath = join(assetsDir, process.platform === 'win32' ? 'icon.ico' : 'icon_256x256.png');
+const trayIconPath = join(assetsDir, process.platform === 'win32' ? 'icon.ico' : 'icon_32x32.png');
+
+// Recover a usable PATH for spawned children. macOS/Linux GUI launches (Finder,
+// Dock) inherit a minimal PATH with no Homebrew / nvm / volta, so `claude`,
+// `cloudflared`, and `node` can't be found. Resolve the login shell's PATH and
+// union it with common tool locations. Cached after first call.
+let _cachedPath = null;
+function enrichedPath() {
+  if (_cachedPath) return _cachedPath;
+  const parts = [];
+  const add = (p) => { if (p && !parts.includes(p)) parts.push(p); };
+  for (const p of (process.env.PATH || '').split(':')) add(p);
+  try {
+    const shell = process.env.SHELL || '/bin/zsh';
+    const out = execFileSync(shell, ['-lc', 'echo "__CRUNDI_PATH__:$PATH"'], { encoding: 'utf8', timeout: 5000 });
+    const m = out.match(/__CRUNDI_PATH__:(.*)/);
+    if (m) for (const p of m[1].trim().split(':')) add(p);
+  } catch { /* ignore — fall back to the common dirs below */ }
+  for (const p of ['/opt/homebrew/bin', '/opt/homebrew/sbin', '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin', join(homedir(), '.local', 'bin')]) add(p);
+  _cachedPath = parts.filter(Boolean).join(':');
+  return _cachedPath;
+}
 
 // ─── State ───
 let mainWindow = null;
@@ -122,9 +151,12 @@ function createWindow() {
     minWidth: 800,
     minHeight: 500,
     title: 'Crundi',
-    icon: join(assetsDir, 'icon.ico'),
+    icon: windowIconPath,
     frame: false,
-    titleBarStyle: 'hidden',
+    // macOS: omit titleBarStyle so the window is fully frameless (no traffic
+    // lights). 'hidden' would keep the native controls visible. Crundi draws its
+    // own min/max/close controls. Other platforms keep the hidden title bar.
+    ...(process.platform === 'darwin' ? {} : { titleBarStyle: 'hidden' }),
     backgroundColor: '#0a0a0f',
     webPreferences: {
       preload: join(__dirname, 'preload.js'),
@@ -172,7 +204,7 @@ function createWindow() {
 
 function createTray() {
   appendLog('[lifecycle] Creating tray...');
-  const iconPath = join(assetsDir, 'icon.ico');
+  const iconPath = trayIconPath;
   const icon = existsSync(iconPath)
     ? nativeImage.createFromPath(iconPath).resize({ width: 16, height: 16 })
     : nativeImage.createEmpty();
@@ -289,7 +321,10 @@ function startBot() {
   setBotStatus('starting');
   appendLog('Starting Crundi...');
 
-  const nodeExe = app.isPackaged ? 'node' : process.execPath;
+  // Run the server with Electron's bundled Node via ELECTRON_RUN_AS_NODE so the
+  // packaged app never depends on a system `node` being installed or on PATH —
+  // critical on macOS, where GUI-launched apps get a stripped PATH.
+  const nodeExe = process.execPath;
   const entryScript = join(srcDir, 'index.js');
   appendLog(`[electron] node: ${nodeExe}`);
   appendLog(`[electron] script: ${entryScript}`);
@@ -300,9 +335,16 @@ function startBot() {
   const spawnEnv = {
     ...process.env,
     ELECTRON_RUN: '1',
+    ELECTRON_RUN_AS_NODE: '1',
     DOTENV_PATH: envPath,
     DATA_DIR: dataDir,
   };
+  // GUI launches on macOS/Linux inherit a minimal PATH — recover it so the
+  // server can find claude, cloudflared, node, etc.
+  if (process.platform !== 'win32') {
+    spawnEnv.PATH = enrichedPath();
+    appendLog(`[electron] PATH enriched (${spawnEnv.PATH.split(':').length} entries)`);
+  }
   // Dev mode (npm run dev → electron . --dev): use a separate port and skip
   // Cloudflare so it never collides with a production instance on 8888.
   const isDev = !app.isPackaged && process.argv.includes('--dev');
@@ -547,6 +589,14 @@ function checkForUpdates(manual = false) {
   if (!app.isPackaged) {
     appendLog('[update] Skipped (dev build — packaged app only)');
     if (manual && mainWindow) dialog.showMessageBox(mainWindow, { type: 'info', message: 'Update checks run in the installed app only.' });
+    return;
+  }
+  // macOS auto-update needs a signed + notarized app and a mac release channel
+  // (latest-mac.yml). This ad-hoc build has neither — checking only 404s. Update
+  // by installing a newer DMG.
+  if (process.platform === 'darwin') {
+    appendLog('[update] Skipped on macOS (no signed/notarized release channel)');
+    if (manual && mainWindow) dialog.showMessageBox(mainWindow, { type: 'info', message: 'Auto-update isn’t available in this macOS build. Update by installing a newer DMG.' });
     return;
   }
   if (!updateState.enabled && !manual) return; // respect the opt-out for automatic checks

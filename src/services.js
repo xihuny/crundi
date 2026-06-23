@@ -23,6 +23,22 @@ import {
 
 const execP = promisify(exec);
 
+const isWin = process.platform === 'win32';
+
+/**
+ * Force-kill a process and its whole subtree, cross-platform.
+ * Windows: taskkill /T. POSIX: signal the process group (services are spawned
+ * `detached` so the shell is a group leader) and fall back to the bare pid.
+ */
+function killTree(pid, signal = 'SIGTERM') {
+  if (!pid) return;
+  if (isWin) {
+    try { spawn('taskkill', ['/F', '/T', '/PID', String(pid)], { shell: true, windowsHide: true, stdio: 'ignore' }); } catch { /* ignore */ }
+  } else {
+    try { process.kill(-pid, signal); } catch { try { process.kill(pid, signal); } catch { /* already gone */ } }
+  }
+}
+
 // key -> ServiceEntry (live process state). Registry holds persistent config.
 const running = new Map();
 
@@ -54,6 +70,9 @@ function scrubbedEnv() {
     'ANTHROPIC_API_KEY', 'CLAUDE_MODEL', 'DEFAULT_MODE',
     'CLAUDE_TIMEOUT', 'PROJECTS_DIR', 'DATA_DIR',
     'CLAUDE_PROJECTS_DIR', 'DOTENV_PATH',
+    // Don't let the server's Electron-as-Node markers leak into services —
+    // an Electron-based dev server would misbehave with ELECTRON_RUN_AS_NODE set.
+    'ELECTRON_RUN_AS_NODE', 'ELECTRON_RUN',
   ];
   for (const k of strip) delete e[k];
   return e;
@@ -81,6 +100,8 @@ export function startService(key) {
       env: scrubbedEnv(),
       windowsHide: true,
       shell: true,
+      // POSIX: own process group so the whole subtree can be killed together.
+      detached: !isWin,
     });
   } catch (err) {
     return { ok: false, error: `Failed to spawn: ${err.message}` };
@@ -157,7 +178,7 @@ export function stopService(key) {
         windowsHide: true,
       });
     } else {
-      spawn('taskkill', ['/F', '/T', '/PID', String(entry.proc.pid)], { shell: true, windowsHide: true });
+      killTree(entry.proc.pid);
     }
     entry.status = 'stopped';
     entry.exitCode = null;
@@ -235,15 +256,19 @@ export async function killAllServices() {
   for (const [, entry] of running) {
     if (entry.status !== 'running') continue;
 
-    const spec = entry.stopCommand
-      ? { cmd: entry.stopCommand, args: [], cwd: entry.projectPath, timeoutMs: 20000 }
-      : { cmd: 'taskkill', args: ['/F', '/T', '/PID', String(entry.proc.pid)], cwd: undefined, timeoutMs: 5000 };
+    // No custom stop command: just signal the process tree and move on.
+    if (!entry.stopCommand) {
+      killTree(entry.proc?.pid);
+      continue;
+    }
 
+    // Custom stop command (e.g. `docker compose down`): run it and wait so it
+    // actually completes before the process exits.
     jobs.push(new Promise((resolve) => {
       let child;
       try {
-        child = spawn(spec.cmd, spec.args, {
-          cwd: spec.cwd,
+        child = spawn(entry.stopCommand, [], {
+          cwd: entry.projectPath,
           shell: true,
           windowsHide: true,
           stdio: 'ignore',
@@ -253,7 +278,7 @@ export async function killAllServices() {
       const timer = setTimeout(() => {
         try { child.kill(); } catch { /* ignore */ }
         resolve();
-      }, spec.timeoutMs);
+      }, 20000);
       child.once('exit', () => { clearTimeout(timer); resolve(); });
       child.once('error', () => { clearTimeout(timer); resolve(); });
     }));
@@ -345,19 +370,29 @@ async function sampleAllMemory() {
   if (pids.length === 0) { pidMemoryBytes.clear(); return; }
 
   let procs;
-  try {
-    const { stdout } = await execP(
-      'wmic process get ProcessId,ParentProcessId,WorkingSetSize /format:csv',
-      { windowsHide: true, maxBuffer: 8 * 1024 * 1024 },
-    );
-    procs = parseWmicCsv(stdout);
-  } catch {
+  if (isWin) {
     try {
       const { stdout } = await execP(
-        'powershell -NoProfile -Command "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,WorkingSetSize | ConvertTo-Csv -NoTypeInformation"',
+        'wmic process get ProcessId,ParentProcessId,WorkingSetSize /format:csv',
         { windowsHide: true, maxBuffer: 8 * 1024 * 1024 },
       );
-      procs = parsePsCsv(stdout);
+      procs = parseWmicCsv(stdout);
+    } catch {
+      try {
+        const { stdout } = await execP(
+          'powershell -NoProfile -Command "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,WorkingSetSize | ConvertTo-Csv -NoTypeInformation"',
+          { windowsHide: true, maxBuffer: 8 * 1024 * 1024 },
+        );
+        procs = parsePsCsv(stdout);
+      } catch {
+        return;
+      }
+    }
+  } else {
+    // POSIX: `ps` reports RSS in kilobytes.
+    try {
+      const { stdout } = await execP('ps -axo pid=,ppid=,rss=', { maxBuffer: 8 * 1024 * 1024 });
+      procs = parsePsUnix(stdout);
     } catch {
       return;
     }
@@ -402,6 +437,20 @@ function parseWmicCsv(stdout) {
     const mem = parseInt(parts[3], 10);
     if (!Number.isFinite(pid)) continue;
     out.push({ pid, ppid: Number.isFinite(ppid) ? ppid : 0, mem: Number.isFinite(mem) ? mem : 0 });
+  }
+  return out;
+}
+
+function parsePsUnix(stdout) {
+  const out = [];
+  for (const line of stdout.split('\n')) {
+    const parts = line.trim().split(/\s+/);
+    if (parts.length < 3) continue;
+    const pid = parseInt(parts[0], 10);
+    const ppid = parseInt(parts[1], 10);
+    const rssKb = parseInt(parts[2], 10);
+    if (!Number.isFinite(pid)) continue;
+    out.push({ pid, ppid: Number.isFinite(ppid) ? ppid : 0, mem: Number.isFinite(rssKb) ? rssKb * 1024 : 0 });
   }
   return out;
 }

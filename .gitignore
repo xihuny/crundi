@@ -19,3 +19,6 @@ screenshots/
 clipboard-*.png
 crundi_attachments/
 .claude/settings.local.json
+
+# macOS
+.DS_Store

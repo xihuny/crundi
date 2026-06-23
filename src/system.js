@@ -8,6 +8,8 @@
 import { execFile, execSync, execFileSync } from 'child_process';
 import { Window, Monitor as Screen } from 'node-screenshots';
 
+const isWin = process.platform === 'win32';
+
 // ─── List all open windows (across all virtual desktops) ───
 
 const SKIP_TITLES = new Set(['', 'Program Manager', 'Windows Input Experience']);
@@ -96,9 +98,11 @@ export function listWindows() {
   }
   const nsMap = new Map(nsWindows.map(w => [w.hwnd, w]));
 
-  // Get COM-based enumeration (all desktops)
+  // Get COM-based enumeration (all desktops). Windows-only — cross-desktop
+  // enumeration relies on the IVirtualDesktopManager COM interface via
+  // PowerShell. On macOS/Linux we use the node-screenshots list directly.
   let comWindows = [];
-  try {
+  if (isWin) try {
     const raw = execFileSync(
       'powershell.exe',
       ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', PS_ENUM_ALL_WINDOWS],
@@ -187,6 +191,7 @@ export function listWindows() {
 }
 
 function isScreenLocked() {
+  if (!isWin) return false; // lock detection is Windows-specific (LogonUI probe)
   try {
     const result = execSync(
       'powershell -NoProfile -NonInteractive -WindowStyle Hidden -Command "Get-Process -Name LogonUI -ErrorAction SilentlyContinue | Select-Object -First 1 | ForEach-Object { echo locked }"',
@@ -288,7 +293,8 @@ export async function screenshotWindow(windowId) {
     return image.toPng();
   }
 
-  // Fallback: PrintWindow via PowerShell (works cross-desktop)
+  // Fallback: PrintWindow via PowerShell (works cross-desktop) — Windows only.
+  if (!isWin) throw new Error(`Window ${id} not found (it may be minimized or on another Space)`);
   const { tmpdir } = await import('node:os');
   const { join } = await import('node:path');
   const { readFileSync, unlinkSync } = await import('node:fs');
